@@ -252,6 +252,86 @@ private def mkSym (name : String) : sym :=
     symbols the parsed libc bodies reference. -/
 def internSym (name : String) : sym := mkSym name
 
+/-! ## Holes: antiquotation in Core fragments
+
+A consumer that quotes Core FRAGMENTS into Lean terms (Cirilline's quoted
+programs) needs to choose the symbols itself and to splice terms it already
+has. The fragment entry points (`parseExprFragment`, `parsePexprFragment`,
+end of file) therefore accept HOLES `@[text]`: `text` is opaque to this
+parser (brackets balanced, no other structure), and the hole becomes a
+symbol that records where it was and what kind of syntax it stands for, for
+the consumer to replace. Three positions accept a hole:
+
+- every position `lexSymId` reads (binders, `save`/`run` labels, `struct`
+  and `union` tags, `member_shift`'s tag, declaration names): kind `sym`;
+- a pure-expression atom (`pPexprAtom`): kind `pexpr`, or kind `sym` when
+  the hole is a callee, `@[f](args)` (a `PEcall (Sym _)`, as for a name);
+- an effectful-expression atom (`pExprAtom`): kind `expr`, carried as
+  `pure(<hole>)` (`Epure (PEsym _)`), since Core has no bare symbol there.
+
+A hole symbol is `Symbol "@hole:<kind>" <byte offset of the @> (SD_Id text)`.
+Its digest is never `""`, the digest of every symbol `mkSym` makes, so it is
+never `symbolEquality`-equal to a parsed name, and two holes never share an
+offset. `@` occurs nowhere in Core's lexical grammar (core_lexer.mll), so
+the lexing of every Core text is unchanged; `parseFile` and
+`parseLibraryFile` REFUSE a text with a hole (the scan before the parse, see
+`parseRaw`), so no hole symbol ever reaches a parsed file. -/
+
+/-- What a hole stands for. -/
+inductive HoleKind where
+  | sym
+  | pexpr
+  | expr
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+/-- The digest of a hole symbol of this kind. -/
+def HoleKind.digest : HoleKind → String
+  | .sym => "@hole:sym"
+  | .pexpr => "@hole:pexpr"
+  | .expr => "@hole:expr"
+
+/-- A hole: its kind, the byte offset of its `@` in the input, and its text
+    (whitespace-trimmed, without the brackets). -/
+structure Hole where
+  kind : HoleKind
+  offset : Nat
+  text : String
+  deriving BEq, DecidableEq, Repr, Inhabited
+
+/-- The symbol a hole parses to. -/
+def Hole.toSym (h : Hole) : sym := Symbol h.kind.digest h.offset (SD_Id h.text)
+
+/-- The hole a symbol stands for, if it is a hole symbol. -/
+def Hole.ofSym? : sym → Option Hole
+  | Symbol d n (SD_Id t) =>
+    ([HoleKind.sym, .pexpr, .expr].find? (·.digest == d)).map fun k => ⟨k, n, t⟩
+  | _ => none
+
+theorem Hole.ofSym?_toSym (h : Hole) : Hole.ofSym? h.toSym = some h := by
+  cases h with | mk k n t => cases k <;> rfl
+
+/-- The body of a hole after its `@[`, up to the matching `]` (consumed);
+    brackets nest. -/
+private partial def lexHoleBody (depth : Nat) (acc : String) : P String := do
+  match ← peek? with
+  | none => fail "CoreParser: unterminated hole `@[…]`"
+  | some ']' =>
+    skip
+    if depth == 0 then return acc else lexHoleBody (depth - 1) (acc.push ']')
+  | some '[' => skip; lexHoleBody (depth + 1) (acc.push '[')
+  | some c => skip; lexHoleBody depth (acc.push c)
+
+/-- A hole `@[text]` of kind `k` (see the section comment), with its
+    trailing whitespace. -/
+private def lexHole (k : HoleKind) : P Hole := do
+  let b ← getByte
+  skipChar '@'
+  skipChar '['
+  let text := (← lexHoleBody 0 "").trimAscii.copy
+  if text.isEmpty then fail "CoreParser: empty hole `@[]`"
+  lexWs
+  return ⟨k, b, text⟩
+
 /-- The unknown location placeholder. -/
 private def loc0 : CerbLocation.Loc := CerbLocation.unknown
 
@@ -270,6 +350,7 @@ private def coreValueKeywords : List String := ["True", "False", "Unit"]
 
 /-- Parse an identifier into a `sym`. -/
 private def lexSymId : P sym := do
+  if (← peek?) == some '@' then return (← lexHole .sym).toSym
   let name ← lexIdent
   -- TRIPWIRE (zero-discrepancy Z2-CP-17): a binder/declaration spelled
   -- `True`/`False`/`Unit` (a C identifier reaching the dump plain) would be
@@ -1253,6 +1334,17 @@ partial def pPexprAtom (minPrec : Nat := 0) : P PE := do
   | some '(' => (attempt pPexprParen) <|> (attempt pPexprTuple) <|> (attempt pPexprStruct) <|> pPexprUnion
   | some '[' => (attempt pPexprListLiteral) <|> (attempt pPexprListEmpty) <|> pPexprListNoAnnot
   | some '-' => pPexprMinus
+  | some '@' =>
+    -- A hole (fragment entry points only; see "Holes" above): a callee
+    -- `@[f](args)` is a symbol, as for a name; otherwise a pure expression.
+    let h ← lexHole .pexpr
+    match ← peek? with
+    | some '(' =>
+      lexSym "("
+      let args ← sepByComma pPexpr
+      lexSym ")"
+      return (mkPE (PEcall (Sym { h with kind := .sym }.toSym) args))
+    | _ => return (mkPE (PEsym h.toSym))
   | some '<' =>
       -- Fix 4: impl constant or impl function call <name>(args)
       let iCst ← lexImpl
@@ -2013,6 +2105,9 @@ private partial def pExprAtom : P Expr' := do
   | some 's' => (attempt pExprSave) <|> pExprAction
   | some 'r' => (attempt pExprRun) <|> pExprAction
   | some 'n' => (attempt pExprNeg) <|> (attempt pExprNd) <|> pExprAction
+  | some '@' =>
+    -- A hole (fragment entry points only; see "Holes" above), as `pure(<hole>)`.
+    return (mkE (Epure (mkPE (PEsym (← lexHole .expr).toSym))))
   | _ => pExprAction
 
 /- ### Layout-sensitive `;` sequencing (arc-6 S1)
@@ -2477,6 +2572,9 @@ metadata names rekey onto symbols of parsed dumps. -/
 private structure ScanSt where
   seen : Std.HashMap UInt64 String := {}
   collision : Option (String × String) := none
+  /-- A hole opener `@[` outside comments and string literals (see "Holes";
+      refused by `parseRaw`: a hole is not Core). -/
+  hole : Bool := false
   deriving Inhabited
 
 /-- Skip a block comment body to past `-}` (no nesting, matching the
@@ -2510,6 +2608,8 @@ private def scanStep (fuel : Nat) (st : ScanSt) (l : List Char) : ScanSt :=
       scanStep fuel st (scanToBlockClose rest)          -- block comment
     | '"' :: rest =>
       scanStep fuel st (scanToQuote rest)               -- string literal
+    | '@' :: '[' :: rest =>
+      scanStep fuel { st with hole := true } rest       -- hole opener
     | c :: rest =>
       if isIdentStart c then
         let tok : String := String.ofList (c :: rest.takeWhile isIdentCont)
@@ -2537,20 +2637,32 @@ private def scanStep (fuel : Nat) (st : ScanSt) (l : List Char) : ScanSt :=
       else
         scanStep fuel st rest
 
-/-- Scan the whole input; `some (a, b)` = two distinct identifiers with
-    colliding hashes (symbol conflation would be silent — fail-stop). -/
-private def scanHashCollisions (input : String) : Option (String × String) :=
-  (scanStep (input.length + 1) {} input.toList).collision
+/-- Scan the whole input: `collision = some (a, b)` = two distinct
+    identifiers with colliding hashes (symbol conflation would be silent —
+    fail-stop); `hole` = a hole opener (see "Holes"). -/
+private def scanHashCollisions (input : String) : ScanSt :=
+  scanStep (input.length + 1) {} input.toList
+
+/-- The fail-stop message of the collision tripwire. -/
+private def collisionMessage (a b : String) : String :=
+  s!"SYMBOL-HASH COLLISION (fail-stop): distinct Core identifiers '{a}' and '{b}' share String.hash {a.hash}; CoreParser symbol identity (mkSym) would silently conflate them (arc-14 F3 tripwire, cf. the CERB_FRESH_BASE floor probe)"
 
 /-- The raw parse (markers unresolved) — use `parseFile`/`parseLibraryFile`.
     Fails if parsing produces an error (an EMPTY file is a parse error,
     Z2-CP-11). FAIL-STOPS (arc-14 F3, sem:G6) if the input contains two
-    distinct hash-colliding identifiers — see the tripwire note above. -/
+    distinct hash-colliding identifiers — see the tripwire note above.
+    REFUSES a text with a hole opener `@[` outside comments and string
+    literals: holes are for the fragment entry points only (see "Holes"),
+    so no hole symbol reaches a parsed file. `@` is not in Core's lexical
+    grammar, so the refusal never fires on Core text. -/
 private def parseRaw (input : String) : Except String CoreFile :=
-  match scanHashCollisions input with
-  | some (a, b) =>
-    .error s!"SYMBOL-HASH COLLISION (fail-stop): distinct Core identifiers '{a}' and '{b}' share String.hash {a.hash}; CoreParser symbol identity (mkSym) would silently conflate them (arc-14 F3 tripwire, cf. the CERB_FRESH_BASE floor probe)"
+  let st := scanHashCollisions input
+  match st.collision with
+  | some (a, b) => .error (collisionMessage a b)
   | none =>
+    if st.hole then
+      .error "CoreParser: a hole `@[…]` is not Core; holes are accepted by the fragment entry points only (parseExprFragment, parsePexprFragment)"
+    else
     match pCoreFile.run input with
     | .ok cf => .ok cf
     | .error e => .error s!"parse error: {e}"
@@ -2802,6 +2914,33 @@ def parseFile (input : String) : Except String CoreFile :=
     (the section comment). -/
 def parseLibraryFile (file : String) (input : String) : Except String CoreFile :=
   (parseRaw input).map (stampLibraryFile file input)
+
+/-! ## Fragment entry points (holes accepted; see "Holes")
+
+A FRAGMENT is one effectful or pure expression, alone in the input
+(whitespace and comments around it allowed), with holes `@[text]` where the
+consumer splices its own terms. Names that are not in holes are interned as
+in a file (`mkSym`, by name); a consumer that wants every symbol to be its
+own can refuse the symbols whose digest is `""`. The collision tripwire runs
+as for a file. Parse-time position markers are erased to `Loc.unknown`, as
+`parseFile` does. -/
+
+/-- Run a fragment parser over the whole input. -/
+private def runFragment (p : P α) (input : String) : Except String α :=
+  match (scanHashCollisions input).collision with
+  | some (a, b) => .error (collisionMessage a b)
+  | none =>
+    match (do lexWs; let x ← p; eof; pure x).run input with
+    | .ok x => .ok x
+    | .error e => .error s!"parse error: {e}"
+
+/-- Parse an effectful-expression fragment (holes accepted). -/
+def parseExprFragment (input : String) : Except String (generic_expr Unit Unit sym) :=
+  (runFragment pExpr input).map (relocE { lib := none })
+
+/-- Parse a pure-expression fragment (holes accepted). -/
+def parsePexprFragment (input : String) : Except String (generic_pexpr Unit sym) :=
+  (runFragment pPexpr input).map (relocPE { lib := none })
 
 /-- Parse a .core file and return a human-readable summary. -/
 def parseFileSummary (input : String) : Except String String :=
@@ -3082,5 +3221,15 @@ def renameFile (ctx : RenameCtx) (cf : CoreFile) : CoreFile :=
     tagDefs := cf.tagDefs.map fun (s, (loc, td)) => (ctx.onTag s, (loc, renameTagDef ctx td))
     globs := cf.globs.map fun (s, g) => (ctx.onSym s, renameGlob ctx g)
     ailnames := cf.ailnames.map fun (n, s) => (n, ctx.onSym s) }
+
+/-- Rename every symbol of an effectful expression (public: for the
+    consumers of the fragment entry points, and the hole tests, which
+    compare a fragment with holes to the same fragment with names). -/
+def renameExpr (ctx : RenameCtx) : generic_expr Unit Unit sym → generic_expr Unit Unit sym :=
+  renameE ctx
+
+/-- Rename every symbol of a pure expression (see `renameExpr`). -/
+def renamePexpr (ctx : RenameCtx) : generic_pexpr Unit sym → generic_pexpr Unit sym :=
+  renamePE ctx
 
 end CoreParser

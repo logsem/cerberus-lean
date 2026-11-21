@@ -958,6 +958,98 @@ def testFiles : TestM Unit := do
   else
     IO.println "  (skipping libc.core tests — pin not found)"
 
+/-! ## Holes: the fragment entry points (`@[text]`, see CoreParser "Holes") -/
+
+/-- Assert a Boolean. -/
+def assertTrue (name : String) (b : Bool) (msg : String := "false") : TestM Unit :=
+  if b then pass name else fail_ name msg
+
+/-- The name a hole's text would parse to (`mkSym`); other symbols unchanged. -/
+def holeToName (s : sym) : sym :=
+  match CoreParser.Hole.ofSym? s with
+  | some h => CoreParser.internSym h.text
+  | none => s
+
+def holeToNameCtx : CoreParser.RenameCtx := { onSym := holeToName, onTag := holeToName }
+
+/-- `withHoles`, its holes replaced by the names in them, is `withNames`
+    (both parsed as effectful fragments). -/
+def assertExprHoles (name withHoles withNames : String) : TestM Unit :=
+  match CoreParser.parseExprFragment withHoles, CoreParser.parseExprFragment withNames with
+  | .ok e1, .ok e2 =>
+    assertTrue name (CoreParser.renameExpr holeToNameCtx e1 == e2) "differs from the named fragment"
+  | .error e, _ => fail_ name s!"with holes: {e}"
+  | _, .error e => fail_ name s!"with names: {e}"
+
+/-- The same, for pure fragments. -/
+def assertPexprHoles (name withHoles withNames : String) : TestM Unit :=
+  match CoreParser.parsePexprFragment withHoles, CoreParser.parsePexprFragment withNames with
+  | .ok e1, .ok e2 =>
+    assertTrue name (CoreParser.renamePexpr holeToNameCtx e1 == e2) "differs from the named fragment"
+  | .error e, _ => fail_ name s!"with holes: {e}"
+  | _, .error e => fail_ name s!"with names: {e}"
+
+/-- The hole of a symbol, if any (for the kind and offset checks). -/
+def holeOf (s : sym) : Option CoreParser.Hole := CoreParser.Hole.ofSym? s
+
+def testHoles : TestM Unit := do
+  IO.println "=== Holes (fragment entry points) ==="
+
+  -- Each position, against the same fragment with names.
+  assertExprHoles "binder, expr and pexpr holes"
+    "let strong @[y]: loaded integer = @[e] in pure(@[y] + 2)"
+    "let strong y: loaded integer = pure(e) in pure(y + 2)"
+  assertExprHoles "tuple binders, unseq, neg action"
+    "let weak (@[a1]: pointer, @[a2]: loaded integer) = unseq(pure(@[x]), pure(Specified(1))) in neg(store('signed int', @[a1], @[a2]))"
+    "let weak (a1: pointer, a2: loaded integer) = unseq(pure(x), pure(Specified(1))) in neg(store('signed int', a1, a2))"
+  assertExprHoles "save and run labels and parameters"
+    "save @[ret]: loaded integer (@[r]: loaded integer := Specified(0)) in run @[ret](@[r])"
+    "save ret: loaded integer (r: loaded integer := Specified(0)) in run ret(r)"
+  assertExprHoles "sequencing (layout rule) with expr holes"
+    "@[s1] ;\n@[s2] ;\npure(Unit)"
+    "pure(s1) ;\npure(s2) ;\npure(Unit)"
+  assertPexprHoles "callee hole" "@[f](1, @[a])" "f(1, a)"
+  match CoreParser.parsePexprFragment "@[xs[0]] + 1" with
+  | .ok (Pexpr _ _ (PEop _ (Pexpr _ _ (PEsym s)) _)) =>
+    assertTrue "nested brackets in a hole's text" (holeOf s == some ⟨.pexpr, 0, "xs[0]"⟩) s!"{repr (holeOf s)}"
+  | _ => fail_ "nested brackets in a hole's text" "unexpected shape"
+
+  -- Kinds, offsets (byte offset of the `@`) and texts (trimmed).
+  match CoreParser.parsePexprFragment "  @[ y ] + 2" with
+  | .ok (Pexpr _ _ (PEop _ (Pexpr _ _ (PEsym s)) _)) =>
+    assertTrue "pexpr hole: kind, offset, trimmed text" (holeOf s == some ⟨.pexpr, 2, "y"⟩) s!"{repr (holeOf s)}"
+  | _ => fail_ "pexpr hole: kind, offset, trimmed text" "unexpected shape"
+  match CoreParser.parsePexprFragment "@[f](1)" with
+  | .ok (Pexpr _ _ (PEcall (Sym s) _)) =>
+    assertTrue "callee hole: kind sym" (holeOf s == some ⟨.sym, 0, "f"⟩) s!"{repr (holeOf s)}"
+  | _ => fail_ "callee hole: kind sym" "unexpected shape"
+  match CoreParser.parseExprFragment "let weak @[x]: integer = pure(1) in @[k]" with
+  | .ok (Expr _ (Ewseq (Pattern _ (CaseBase (some s, _))) _ (Expr _ (Epure (Pexpr _ _ (PEsym t)))))) =>
+    assertTrue "binder hole: kind sym" (holeOf s == some ⟨.sym, 9, "x"⟩) s!"{repr (holeOf s)}"
+    assertTrue "expr hole: kind expr, as pure(<hole>)" (holeOf t == some ⟨.expr, 36, "k"⟩) s!"{repr (holeOf t)}"
+  | _ => fail_ "binder and expr holes: kinds" "unexpected shape"
+  assertTrue "a parsed name is not a hole" (holeOf (CoreParser.internSym "x") == none)
+
+  -- A fragment without holes is what a file's body parses to.
+  let body := "let strong x: pointer = create(Ivalignof('signed int'), 'signed int') in store('signed int', x, Specified(1))"
+  match CoreParser.parseFile s!"proc main (): eff unit := {body}", CoreParser.parseExprFragment body with
+  | .ok cf, .ok e =>
+    match cf.procs with
+    | [(_, Proc _ _ _ _ b)] => assertTrue "fragment = file body (positions erased alike)" (b == e)
+    | _ => fail_ "fragment = file body (positions erased alike)" "unexpected file shape"
+  | .error e, _ => fail_ "fragment = file body (positions erased alike)" s!"file: {e}"
+  | _, .error e => fail_ "fragment = file body (positions erased alike)" s!"fragment: {e}"
+
+  -- Refusals.
+  assertErr "empty hole" (CoreParser.parseExprFragment "pure(@[])")
+  assertErr "unterminated hole" (CoreParser.parseExprFragment "pure(@[x)")
+  assertErr "trailing input after the fragment" (CoreParser.parseExprFragment "pure(1) pure(2)")
+  assertErr "parseFile refuses a hole" (CoreParser.parseFile "proc main (): eff unit := pure(@[x])")
+  assertErr "parseLibraryFile refuses a hole"
+    (CoreParser.parseLibraryFile "f.core" "proc main (): eff unit := pure(@[x])")
+  assertCounts "parseFile: `@[` in comments is not a hole"
+    "-- @[x]\n{- @[y] -}\nproc main (): eff unit := pure(Unit)" (0, 1, 0, 0, 0, 0)
+
 end CoreParserTest
 
 def runTests : CoreParserTest.TestM Unit := do
@@ -975,6 +1067,7 @@ def runTests : CoreParserTest.TestM Unit := do
   CoreParserTest.testLibcProductions
   CoreParserTest.testParameterBinders
   CoreParserTest.testFiles
+  CoreParserTest.testHoles
 
 def main : IO Unit := do
   IO.println "CoreParser unit tests"
