@@ -25,6 +25,15 @@ a machine output copied as printed.
   parser, would have touched every combinator's type.
 - [AGENT 2026-11-21] Names outside holes are interned exactly as in a file (`mkSym`). Whether a consumer accepts
   them is the consumer's policy: it can refuse every symbol with digest `""`.
+- [AGENT 2026-11-21] No zero-discrepancy row. The `Z2-CP-nn` numbering belongs to the closed Z2 census
+  (`2026-09-03_zero-discrepancy-design.md` §2.4c, every row disposed in code), and holes are not a Lean-vs-oracle
+  difference: no text is accepted by both parsers with different results. They are declared instead as the
+  `enum` ctype arm is, a DELIBERATE DIVERGENCE NOTE in the code ("a documented superset of the OCaml core
+  grammar"), with a subsection in VALIDATION.md §3 and the CONTRACT.md §3 row (listed in §5 below).
+- [AGENT 2026-11-21] One consumer note, for Cirilline, the consumer of the new API. cerberus-sl and
+  cerberus-caesium get none: on Core text nothing they can observe changed (the file entry points refuse only `@[`,
+  which no Core text contains, §2.3); the only other effect is ten new public names in namespace `CoreParser`
+  (listed in the note).
 
 ## 1. The change (`lean_frontend/CoreParser.lean`)
 
@@ -130,3 +139,14 @@ Build completed successfully (1181 jobs).
   ctype `'…'` would also be refused. Neither can contain `@` in Core text (§2.3).
 - The hole symbol's number is a byte offset into the fragment's input; it is meaningful only to the consumer that
   replaces it, which must replace every hole before the term is used.
+
+## 5. Documents
+
+- `CoreParser.lean`: the section comment "Holes: antiquotation in Core fragments", with its DELIBERATE DIVERGENCE
+  NOTE, and the section comment "Fragment entry points".
+- `CONTRACT.md` §3, the row "Core text (CoreParser)": the fragment entry points as a Lean-only consumer API, the
+  check count (292 → 315), this record; open question: holes stop at symbol and expression positions.
+- `VALIDATION.md` §3, new subsection "Core text fragments with holes (consumer API, 2026-11-21)".
+- `CLAUDE.md`: the `CoreParser.lean` row and the `core-parser-test` count.
+- `docs/2026-11-21_consumer-note-cirilline-core-parser-holes.md`: the consumer contract (what each hole becomes,
+  what the consumer must replace, the new names).

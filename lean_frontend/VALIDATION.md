@@ -1547,6 +1547,28 @@ is numbering every named symbol with metadata joins, or structured
 transport; see [TODO](TODO.md#queued-larger-work) and
 [tray 65](docs/upstream-tray/65-inner-arg-temps-core-symbol-loss.md).
 
+### Core text fragments with holes (consumer API, 2026-11-21)
+
+`CoreParser.parseExprFragment` and `CoreParser.parsePexprFragment` parse ONE
+effectful or pure expression in which `@[text]` is a hole: the parser reads a
+hole where it reads a symbol (kind `sym`), a pure-expression atom (kind
+`pexpr`; `sym` as a callee) or an effectful-expression atom (kind `expr`,
+carried as `pure(<hole>)`), and returns the symbol
+`Symbol "@hole:<kind>" <byte offset> (SD_Id text)` for the consumer to
+replace. They exist for consumers that quote Core fragments into Lean terms
+and choose their own symbols (Cirilline); no mode of the driver calls them.
+This is a documented superset of the OCaml grammar, not a Lean-vs-oracle
+difference: `@` is not in Core's lexical grammar, so the oracle rejects every
+text with a hole, and `parseFile`/`parseLibraryFile` refuse one too (the
+pre-parse scan, an `@[` outside comments and string literals), so no text is
+accepted by both parsers with different results, and no hole symbol reaches a
+parsed file. A hole symbol's digest is never `""`, so it never equals a
+parsed name under `symbolEquality`. Evidence: `core-parser-test`'s
+`testHoles` (18 checks: each hole position against the same fragment written
+with names, kinds and offsets, a hole-free fragment equal to a file's body,
+the refusals); none of the repository's 182 `.core`/`.impl` texts contains
+`@[`. Record: [the holes record](docs/2026-11-21_core-parser-holes-record.md).
+
 ## 4. What is compared, against what
 
 **The oracle.** The OCaml Cerberus in this repository, built from the

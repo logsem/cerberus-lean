@@ -275,7 +275,14 @@ never `symbolEquality`-equal to a parsed name, and two holes never share an
 offset. `@` occurs nowhere in Core's lexical grammar (core_lexer.mll), so
 the lexing of every Core text is unchanged; `parseFile` and
 `parseLibraryFile` REFUSE a text with a hole (the scan before the parse, see
-`parseRaw`), so no hole symbol ever reaches a parsed file. -/
+`parseRaw`), so no hole symbol ever reaches a parsed file.
+
+DELIBERATE DIVERGENCE NOTE: upstream's Core text parser has no holes and no
+fragment entry point (core_parser.mly parses whole files only). The fragment
+entry points are a documented superset of the OCaml core grammar for
+consumers, not a mirror gap: no input both parsers accept parses differently,
+since every file entry point refuses a hole and the oracle rejects `@`
+(VALIDATION.md, "Core text fragments with holes"). -/
 
 /-- What a hole stands for. -/
 inductive HoleKind where
