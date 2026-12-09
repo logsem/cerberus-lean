@@ -28,8 +28,10 @@
 # --runtime, exit 2, no module) a runtime not given as the canonical relative
 # spelling `--runtime=_build/install/default` (an absolute spelling; the
 # runtime from CERB_INSTALL_PREFIX alone) and an input carrying a non-portable
-# (absolute) label, naming the offending spelling or label; the canonical case
-# is the control (exit 0, silent, module written).
+# label (absolute, or with a `..` component climbing above the project root),
+# naming the offending spelling or label; the canonical case and, since
+# 2026-12-08, a `..` include that stays under the root are the controls (exit
+# 0, silent, module written; the latter with its label as cpp spelt it).
 #
 # Each check runs the REAL oracle (cabs-json export, and the oracle's own
 # verdict where the check compares against it) and the Lean driver.
@@ -326,12 +328,40 @@ expect_refusal "quotation of an input whose LEXING labels are absolute (#line-re
 LX=$(oracle_line _build/install/default "$W/lx.c" "$ROOT")
 lean "$ROOT" -- --batch --runtime=_build/install/default "$W/lx.json"
 expect_line "the #line-renamed input is served by --batch and agrees with the oracle" "$LX"
+# A `..` component that stays under the project root (2026-12-08, [USER 2026-12-08]; record
+# lean_frontend/docs/2026-12-08_portable-label-dotdot-record.md): cpp spells a header included
+# as "../inc/h.h" from dd/src/ as `…/dd/src/../inc/h.h` (`./` inserted or not); the label is
+# relative and under the root, so quotation ACCEPTS it and emits it as cpp spelt it. A `..`
+# that climbs above the root, directly or after descending, is REFUSED.
+REL=${W#"$ROOT"/}
+mkdir -p "$W/dd/src" "$W/dd/inc"
+printf 'static int one(void) { return 1; }\n' > "$W/dd/inc/h.h"
+printf '#include "../inc/h.h"\nint main(void) {\n  return one();\n}\n' > "$W/dd/src/m.c"
+cabs _build/install/default "$REL/dd/src/m.c" "$W/dd.json" "$ROOT"
+DDLABEL='/dd/src/\(\./\)\?\.\./inc/h\.h'
+grep -q "\"file\": *\"$REL$DDLABEL\"" "$W/dd.json" \
+    || { echo "$NAME: FAIL — the ../ include plant did not produce a relative label with a .. component (bridge changed?)"; exit 1; }
+lean "$ROOT" -- --quote-core "$Q/DotDotInside.lean" --runtime=_build/install/default "$W/dd.json"
+n=$((n + 1))
+if [[ $RC -ne 0 || -n "$OUT" || -n "$ERR" || "$(head -1 "$Q/DotDotInside.lean" 2>/dev/null)" != "import Core_run_aux" ]]; then
+    fail "quotation of an input whose .. label stays under the root: expected exit 0, silent, a module starting with 'import Core_run_aux'; got rc=$RC: ${OUT:0:200} ${ERR:0:300}"
+elif ! grep -q "$REL$DDLABEL" "$Q/DotDotInside.lean"; then
+    fail "quotation of an input whose .. label stays under the root: the module does not carry the label as cpp spelt it"
+fi
+for up in '../up.c' 'a/../../up.c'; do
+    printf '#line 1 "%s"\nint main(void) {\n  return 0;\n}\n' "$up" > "$W/up.c"
+    cabs _build/install/default "$REL/up.c" "$W/up.json" "$ROOT"
+    rm -f "$Q/Up.lean"
+    lean "$ROOT" -- --quote-core "$Q/Up.lean" --runtime=_build/install/default "$W/up.json"
+    expect_refusal "quotation of an input whose label climbs above the root ($up)" "runtime:" "carries the label \`$up\` (escapes the project root through a \`..\` component)" '["--runtime"]'
+    [[ ! -e "$Q/Up.lean" ]] || fail "quotation of an input whose label climbs above the root ($up) wrote a module"
+done
 lean "$ROOT" -- --quote-core "$Q/Canonical.lean" --runtime=_build/install/default tests/fixtures/001-return-literal/cabs.json
 n=$((n + 1))
 if [[ $RC -ne 0 || -n "$OUT" || -n "$ERR" || ! -s "$Q/Canonical.lean" || "$(head -1 "$Q/Canonical.lean")" != "import Core_run_aux" ]]; then
     fail "canonical quotation control: expected exit 0, silent, a module starting with 'import Core_run_aux'; got rc=$RC: ${OUT:0:200} ${ERR:0:300}"
 fi
-echo "$NAME: quotation hygiene: absolute --runtime, CERB_INSTALL_PREFIX-only, absolute-label and absolute-LEXING-label quotations refused (runtime/--runtime); canonical control written ($(wc -c < "$Q/Canonical.lean" 2>/dev/null || echo 0) bytes)"
+echo "$NAME: quotation hygiene: absolute --runtime, CERB_INSTALL_PREFIX-only, absolute-label, absolute-LEXING-label and two root-escaping ..-label quotations refused (runtime/--runtime); a .. label under the root quoted as spelt; canonical control written ($(wc -c < "$Q/Canonical.lean" 2>/dev/null || echo 0) bytes)"
 
 [[ $fails -eq 0 ]] || { echo "$NAME: $fails of $n witnesses FAILED"; exit 1; }
-echo "$NAME: OK ($n witnesses: --runtime/CERB_INSTALL_PREFIX resolution and priority, planted cwd std.core ignored, planted prefix used, 5 runtime refusals, 1 cross-runtime and 3 library-location refusals, 1 control agreeing with the oracle, relative fixture-001 classifier agreement (both engines: suffix AND resolved membership) and execution control, 4 served UB-location agreement pins (./, unprefixed, absolute, libcore), a root-level /runtime/libcore plant refused by both engines, 4 quotation-convention refusals (absolute --runtime, CERB_INSTALL_PREFIX only, absolute source label, absolute lexing label) with the #line-renamed input served by --batch, and the canonical quotation control)"
+echo "$NAME: OK ($n witnesses: --runtime/CERB_INSTALL_PREFIX resolution and priority, planted cwd std.core ignored, planted prefix used, 5 runtime refusals, 1 cross-runtime and 3 library-location refusals, 1 control agreeing with the oracle, relative fixture-001 classifier agreement (both engines: suffix AND resolved membership) and execution control, 4 served UB-location agreement pins (./, unprefixed, absolute, libcore), a root-level /runtime/libcore plant refused by both engines, 6 quotation-convention refusals (absolute --runtime, CERB_INSTALL_PREFIX only, absolute source label, absolute lexing label, two labels whose .. climbs above the root) with the #line-renamed input served by --batch, a .. label under the root quoted as spelt, and the canonical quotation control)"

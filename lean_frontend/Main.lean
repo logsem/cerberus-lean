@@ -700,12 +700,31 @@ def refuseQuotationRuntime (cli : Option String) : IO Unit := do
     let env := (← IO.getEnv "CERB_INSTALL_PREFIX").getD ""
     refuse s!"the runtime came from CERB_INSTALL_PREFIX=`{env}`, not from --runtime"
 
+/-- Whether a relative path's `..` components climb above the directory it starts from,
+    read textually from left to right: a `..` steps up from the depth reached so far, `.` and
+    empty components stay, every other component steps down. `a/../b` and cpp's
+    `dir/./../other/h.h` for a header included as `"../other/h.h"` from `dir/` stay under
+    it; `../x` and `a/../../x` climb above it. -/
+def climbsAboveRoot (f : String) : Bool :=
+  let step : Option Nat → String → Option Nat
+    | none, _ => none
+    | some d, ".." => if d == 0 then none else some (d - 1)
+    | some d, "." => some d
+    | some d, "" => some d
+    | some d, _ => some (d + 1)
+  ((f.splitOn "/").foldl step (some 0)).isNone
+
 /-- A label is portable iff it is relative and stays under the project root: no leading
-    `/` and no `..` component (cpp's `./`-prefixed spellings and `<built-in>`-style names
-    are relative and pass). `some why` names the defect. -/
+    `/`, and no `..` component that climbs above the root (`climbsAboveRoot`). cpp's
+    `./`-prefixed spellings, `<built-in>`-style names and a `..` that stays under the root
+    (a header included as `"../list/h.h"` from a sibling directory) pass; the label is
+    emitted as cpp spelt it, never rewritten. Until 2026-12-08 every `..` component was
+    refused, which refused those includes although their labels are relative and under the
+    root ([USER 2026-12-08]; record `docs/2026-12-08_portable-label-dotdot-record.md`).
+    `some why` names the defect. -/
 def portableLabel (f : String) : Option String :=
   if f.startsWith "/" then some "an absolute path"
-  else if (f.splitOn "/").contains ".." then some "escapes the project root through a `..` component"
+  else if climbsAboveRoot f then some "escapes the project root through a `..` component"
   else none
 
 /-- The label half of `refuseQuotationRuntime`: every source file name (`files`,

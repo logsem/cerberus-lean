@@ -863,7 +863,11 @@ Nothing else.
   `CERB_INSTALL_PREFIX` alone) AND every source label (`file`) AND every
   lexing label (`lexing_file`) of every input — user TUs and libc metadata
   TUs — is portable: relative and under the project root (no leading `/`, no
-  `..` component). Both label classes are walked because the quotation
+  `..` component that climbs above the root; until 2026-12-08 every `..`
+  component was refused, which refused a header included as `"../list/h.h"`
+  from a sibling directory although its label stays under the root —
+  [USER 2026-12-08], `docs/2026-12-08_portable-label-dotdot-record.md`; such
+  a label is emitted as cpp spelt it, never rewritten). Both label classes are walked because the quotation
   visitor emits both (`Pos.path`); the first version checked `file` only, so
   an absolute source renamed by `#line 1 "rel.c"` quoted with its absolute
   lexing labels (pre-merge review P1-1, fixed 2026-10-27; the witness's
